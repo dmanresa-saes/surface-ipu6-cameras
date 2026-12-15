@@ -87,7 +87,10 @@ def find_loopback(label):
 
 
 def s_fmt_output(fd):
-    fmt = bytearray(204)
+    # v4l2_format is 208 bytes (v4l2_streamparm, below, is 204); a short
+    # buffer makes CPython raise SystemError("buffer overflow") when the
+    # kernel copies its struct back.
+    fmt = bytearray((VIDIOC_S_FMT >> 16) & 0x3FFF)
     struct.pack_into("I", fmt, 0, BUF_TYPE_OUTPUT)
     struct.pack_into("IIII", fmt, 8, W, H, FMT_YUYV, 1)
     fcntl.ioctl(fd, VIDIOC_S_FMT, fmt)

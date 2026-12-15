@@ -309,7 +309,10 @@ def start_capture(entity, subdev, exposure, gain):
 
 
 def s_fmt(fd, buf_type, pixfmt, width, height):
-    fmt = bytearray(204)
+    # v4l2_format is 208 bytes, not the 204 of v4l2_streamparm; the kernel
+    # copies its own struct back, and a short buffer makes CPython raise
+    # SystemError("buffer overflow"). Take the size from the ioctl itself.
+    fmt = bytearray((VIDIOC_S_FMT >> 16) & 0x3FFF)
     struct.pack_into("I", fmt, 0, buf_type)
     struct.pack_into("IIII", fmt, 8, width, height, pixfmt, 1)
     fcntl.ioctl(fd, VIDIOC_S_FMT, fmt)
