@@ -150,7 +150,9 @@ def setup_graph(entity):
             continue
         if not inside:
             continue
-        if "pad1: Source" in line:
+        # media-ctl has printed the pad type in upper case since v4l-utils
+        # 1.30 ("pad1: SOURCE"); older releases wrote "pad1: Source".
+        if "pad1: source" in line.lower():
             want = True
         elif want and '-> "Intel IPU6 ISYS Capture' in line:
             cap = line.split('-> "', 1)[1].split('"', 1)[0]
