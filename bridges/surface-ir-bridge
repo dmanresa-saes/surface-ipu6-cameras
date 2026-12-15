@@ -14,11 +14,14 @@ sensor streams.
 
 import ctypes
 import fcntl
+import glob
+import json
 import signal
 import mmap
 import os
 import re
 import select
+import socket
 import struct
 import subprocess
 import sys
@@ -27,6 +30,64 @@ import time
 import numpy as np
 
 IR_W, IR_H = 640, 480
+# The OV7251 is mounted 90 degrees to the display on the Surface Pro 7+, so
+# the sensor's 640x480 readout is sideways. Rotate the converted frame 90
+# degrees counter-clockwise (np.rot90) and expose the upright 480x640 stream;
+# face detectors (omaFace/Howdy) only see a face once it is upright.
+OUT_W, OUT_H = IR_H, IR_W
+
+
+def focused_monitor_transform():
+    """Current Hyprland transform of the focused output, or None if unavailable.
+
+    The tablet's rotation (omarchy-tablet-mode or any monitor rotation) is a
+    Hyprland output transform 0..3 (counter-clockwise quarter turns). The IR
+    bridge runs as root, so it talks to the user's Hyprland IPC socket
+    directly; the frame is rotated back by the same amount while streaming, so
+    a face stays upright for omaFace in landscape and portrait.
+    """
+    for path in sorted(glob.glob("/run/user/[0-9]*/hypr/*/.socket.sock")):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.25)
+                s.connect(path)
+                s.sendall(b"j/monitors")
+                data = b""
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+            monitors = json.loads(data)
+            live = [m for m in monitors if not m.get("disabled")]
+            chosen = next((m for m in live if m.get("focused")), live[0] if live else None)
+            if chosen is not None:
+                return int(chosen.get("transform", 0)) % 4
+        except (OSError, ValueError, KeyError):
+            continue
+    return None
+
+
+def orient_frame(img, turns):
+    """Rotate the transform-0 upright frame for the current monitor transform.
+
+    `turns` is the correction in quarter turns counter-clockwise. An odd
+    rotation yields 640x480; centre-crop that to 480 wide and pad 80 rows top
+    and bottom so the loopback keeps its fixed 480x640 format at full face
+    resolution.
+    """
+    turns %= 4
+    if turns == 0:
+        return img
+    rotated = np.rot90(img, k=turns)
+    if rotated.shape == img.shape:
+        return rotated
+    off = (rotated.shape[1] - OUT_W) // 2
+    crop = rotated[:, off:off + OUT_W]
+    out = np.zeros((OUT_H, OUT_W), dtype=img.dtype)
+    top = (OUT_H - crop.shape[0]) // 2
+    out[top:top + crop.shape[0], :] = crop
+    return out
 TARGET_MEAN = 110          # 8-bit target for the exposure loop
 # Fallbacks only: the real range is read off the driver at start-up, because
 # the ov7251 module's vts_boost parameter moves the ceiling (e.g. vts_boost=
@@ -150,7 +211,9 @@ def setup_graph(entity):
             continue
         if not inside:
             continue
-        if "pad1: Source" in line:
+        # media-ctl has printed the pad type in upper case since v4l-utils
+        # 1.30 ("pad1: SOURCE"); older releases wrote "pad1: Source".
+        if "pad1: source" in line.lower():
             want = True
         elif want and '-> "Intel IPU6 ISYS Capture' in line:
             cap = line.split('-> "', 1)[1].split('"', 1)[0]
@@ -307,7 +370,10 @@ def start_capture(entity, subdev, exposure, gain):
 
 
 def s_fmt(fd, buf_type, pixfmt, width, height):
-    fmt = bytearray(204)
+    # v4l2_format is 208 bytes, not the 204 of v4l2_streamparm; the kernel
+    # copies its own struct back, and a short buffer makes CPython raise
+    # SystemError("buffer overflow"). Take the size from the ioctl itself.
+    fmt = bytearray((VIDIOC_S_FMT >> 16) & 0x3FFF)
     struct.pack_into("I", fmt, 0, buf_type)
     struct.pack_into("IIII", fmt, 8, width, height, pixfmt, 1)
     fcntl.ioctl(fd, VIDIOC_S_FMT, fmt)
@@ -398,9 +464,15 @@ def run_session(entity, subdev, out_fd):
     # once a reader has the format negotiated it answers EBUSY.
     exposure, gain, digital = 800, 256, 1.0
     gone_since = None
+    transform = focused_monitor_transform()
+    turns = (-transform) % 4 if transform is not None else 0
+    if DEBUG:
+        print(f"  monitor transform {transform}; IR orientation turns={turns}",
+              flush=True)
+    last_orient = time.monotonic()
     cap, pending, exposure_max = start_capture(entity, subdev, exposure, gain)
     exposure = min(exposure, exposure_max)
-    yuyv = np.empty((IR_H, IR_W, 2), dtype=np.uint8)
+    yuyv = np.empty((OUT_H, OUT_W, 2), dtype=np.uint8)
     yuyv[..., 1] = 128
     try:
         last_ae = 0.0
@@ -420,7 +492,24 @@ def run_session(entity, subdev, out_fd):
             else:
                 out = np.clip(img.astype(np.float32) * (digital / 4.0),
                               0, 255).astype(np.uint8)
+            # The sensor readout is sideways on the Surface Pro 7+: rotate 90
+            # degrees counter-clockwise so faces are upright to V4L2 clients.
+            out = np.rot90(out, k=1)
+            # Follow tablet/monitor rotation while streaming (omaFace expects
+            # the face upright regardless of the panel transform).
+            now = time.monotonic()
+            if now - last_orient > 0.5:
+                last_orient = now
+                t = focused_monitor_transform()
+                if t is not None:
+                    new_turns = (-t) % 4
+                    if new_turns != turns:
+                        turns = new_turns
+                        print(f"monitor transform {t}: IR orientation turns={turns}",
+                              flush=True)
             mean = float(out.mean())
+            if turns:
+                out = orient_frame(out, turns)
 
             # Grey -> YUYV with neutral chroma. Browsers and most apps refuse
             # a plain 8-bit greyscale device, so hand them a packed 4:2:2 one.
@@ -522,13 +611,13 @@ def main():
           f"nominal {1 / NOMINAL_FRAME_DT:.2f} fps", flush=True)
 
     out_fd = os.open(loopback, os.O_RDWR)
-    s_fmt(out_fd, BUF_TYPE_OUTPUT, FMT_YUYV, IR_W, IR_H)
+    s_fmt(out_fd, BUF_TYPE_OUTPUT, FMT_YUYV, OUT_W, OUT_H)
 
     # v4l2loopback only starts advertising CAPTURE to other openers once a
     # producer has actually written something, so push one black frame now.
     # Otherwise nothing could ever open the device and the client-usage event
     # this loop waits for would never fire.
-    os.write(out_fd, bytes(IR_W * IR_H * 2))
+    os.write(out_fd, bytes(OUT_W * OUT_H * 2))
 
     sub = bytearray(32)
     struct.pack_into("I", sub, 0, V4L2_EVENT_PRI_CLIENT_USAGE)
