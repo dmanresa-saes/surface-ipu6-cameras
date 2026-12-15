@@ -27,6 +27,11 @@ import time
 import numpy as np
 
 IR_W, IR_H = 640, 480
+# The OV7251 is mounted 90 degrees to the display on the Surface Pro 7+, so
+# the sensor's 640x480 readout is sideways. Rotate the converted frame 90
+# degrees counter-clockwise (np.rot90) and expose the upright 480x640 stream;
+# face detectors (omaFace/Howdy) only see a face once it is upright.
+OUT_W, OUT_H = IR_H, IR_W
 TARGET_MEAN = 110          # 8-bit target for the exposure loop
 # Fallbacks only: the real range is read off the driver at start-up, because
 # the ov7251 module's vts_boost parameter moves the ceiling (e.g. vts_boost=
@@ -400,7 +405,7 @@ def run_session(entity, subdev, out_fd):
     gone_since = None
     cap, pending, exposure_max = start_capture(entity, subdev, exposure, gain)
     exposure = min(exposure, exposure_max)
-    yuyv = np.empty((IR_H, IR_W, 2), dtype=np.uint8)
+    yuyv = np.empty((OUT_H, OUT_W, 2), dtype=np.uint8)
     yuyv[..., 1] = 128
     try:
         last_ae = 0.0
@@ -420,6 +425,9 @@ def run_session(entity, subdev, out_fd):
             else:
                 out = np.clip(img.astype(np.float32) * (digital / 4.0),
                               0, 255).astype(np.uint8)
+            # The sensor readout is sideways on the Surface Pro 7+: rotate 90
+            # degrees counter-clockwise so faces are upright to V4L2 clients.
+            out = np.rot90(out, k=1)
             mean = float(out.mean())
 
             # Grey -> YUYV with neutral chroma. Browsers and most apps refuse
@@ -522,13 +530,13 @@ def main():
           f"nominal {1 / NOMINAL_FRAME_DT:.2f} fps", flush=True)
 
     out_fd = os.open(loopback, os.O_RDWR)
-    s_fmt(out_fd, BUF_TYPE_OUTPUT, FMT_YUYV, IR_W, IR_H)
+    s_fmt(out_fd, BUF_TYPE_OUTPUT, FMT_YUYV, OUT_W, OUT_H)
 
     # v4l2loopback only starts advertising CAPTURE to other openers once a
     # producer has actually written something, so push one black frame now.
     # Otherwise nothing could ever open the device and the client-usage event
     # this loop waits for would never fire.
-    os.write(out_fd, bytes(IR_W * IR_H * 2))
+    os.write(out_fd, bytes(OUT_W * OUT_H * 2))
 
     sub = bytearray(32)
     struct.pack_into("I", sub, 0, V4L2_EVENT_PRI_CLIENT_USAGE)
